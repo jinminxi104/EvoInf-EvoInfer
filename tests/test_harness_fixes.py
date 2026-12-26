@@ -145,20 +145,31 @@ class SampleValidationTests(unittest.TestCase):
         cfg["cell"]["preflight"]["task_sections"] = ["Objective"]
 
         def prompt(stage):
-            return agent.prompt_for({
+            parallel = dict(cfg["parallel"][0])
+            req = {
                 "stage": stage, "job_id": "j", "request_path": "/tmp/r.json",
                 "simulate": False, "cleanup_manifest": "/tmp/c.json",
                 "hardware_instructions": "NVIDIA.", "optimizer_instructions": "opt.",
                 "optimizer_result_contract": "contract.", "config": cfg,
-                "parallel": cfg["parallel"][0],
-            })
+                "parallel": parallel,
+            }
+            if stage == "route":
+                parallel["routes"] = [{"id": "r0", "instructions": "Tune route r0."}]
+                req["route_id"] = "r0"
+            return agent.prompt_for(req)
 
         for stage in ("baseline", "round", "e2e"):
             text = prompt(stage)
             self.assertIn("PRIVATE snapshots", text)
             self.assertIn("must be byte-identical when the stage ends", text)
             self.assertNotIn("Commit everything you write inside either snapshot", text)
-        for stage in ("discover", "block"):
+        for stage in ("block", "layer", "route"):
+            text = prompt(stage)
+            self.assertIn("PRIVATE read-only snapshots", text)
+            self.assertIn("do NOT edit, write files into, or `git commit`", text)
+            self.assertIn("`work/`, `exports/`, `evidence/`", text)
+            self.assertNotIn("Commit everything you write inside either snapshot", text)
+        for stage in ("discover", "capture", "integrate"):
             text = prompt(stage)
             self.assertIn("Commit everything you write inside either snapshot", text)
             self.assertNotIn("must be byte-identical when the stage ends", text)

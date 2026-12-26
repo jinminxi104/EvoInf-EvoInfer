@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import csv
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -18,6 +20,7 @@ from .agent import AgentBackend, cleanup_containers, stage_command_takes_model, 
 from .config import GATEWAY_ERRORS, digest, matrix, model_for, read_json, referenced_files, write_json
 from .evidence import compare, file_hash, physical_wall_reached, require, validate_result
 from .extensions import get_hardware, get_optimizer
+from .preflight import check_tuning_optimizer_changes
 from .resources import Cancelled, GpuPool, exclusive_file, recover_process
 from .skills import freeze_skills, stage_skills, verify_skill_manifest
 from .startup import check_agent_commands
@@ -116,6 +119,42 @@ def git(repo, *args, **kwargs):
 
 def head(repo):
     return git(repo, "rev-parse", "HEAD", text=True).strip()
+
+
+@contextlib.contextmanager
+def readonly_tree(root):
+    """Temporarily strip write bits (a-w) from non-symlink entries under root.
+
+    Prevents direct/generic tuning agents from accidentally mutating or committing
+    into the frozen optimizer snapshot during execution, failing fast with
+    PermissionError instead of discarding hours of work at stage exit. Exact
+    original permissions are always restored top-down on exit.
+    """
+    root_path = Path(root)
+    saved = []
+    try:
+        if root_path.is_dir() and not root_path.is_symlink():
+            for cur_root, _dirs, files in os.walk(root_path, topdown=False, followlinks=False):
+                for name in files:
+                    p = Path(cur_root) / name
+                    if p.is_symlink():
+                        continue
+                    mode = stat.S_IMODE(p.lstat().st_mode)
+                    saved.append((p, mode))
+                    os.chmod(p, mode & ~0o222)
+                rp = Path(cur_root)
+                if not rp.is_symlink():
+                    mode = stat.S_IMODE(rp.lstat().st_mode)
+                    saved.append((rp, mode))
+                    os.chmod(rp, mode & ~0o222)
+        yield
+    finally:
+        for p, mode in reversed(saved):
+            try:
+                if os.path.lexists(p) and not p.is_symlink():
+                    os.chmod(p, mode)
+            except OSError:
+                pass
 
 
 def clone_snapshot(source, target, include_dirty=False):
@@ -1713,8 +1752,19 @@ class Controller:
                     frozen_optimizer = (
                         head(private_optimizer) if not self.simulate else "cpu-simulation"
                     )
+                    lock_optimizer = (
+                        not self.simulate
+                        and tuning
+                        and not uses_cell_driver(request)
+                        and private_optimizer.is_dir()
+                    )
                     try:
-                        self.backend.execute(request, self.stop, fds)
+                        with (
+                            readonly_tree(private_optimizer)
+                            if lock_optimizer
+                            else contextlib.nullcontext()
+                        ):
+                            self.backend.execute(request, self.stop, fds)
                     except RuntimeError as exc:
                         # `e2e_harness.accept` exits with code 2 when it writes a complete,
                         # schema-valid rejected verdict (`status == "ok"`, `decision.accepted is False`).
@@ -1789,26 +1839,19 @@ class Controller:
                             "optimizer changes must be committed",
                         )
                         if tuning:
-                            # A tuning stage may register its own task and judge adapter, but
-                            # must not touch existing checkers, precision math or evaluators.
-                            if head(private_optimizer) != frozen_optimizer:
-                                changed = git(
-                                    private_optimizer,
-                                    "diff",
-                                    "--name-only",
-                                    frozen_optimizer,
-                                    "HEAD",
-                                ).split()
-                                allowed = self.optimizer.registration_paths
-                                require(
-                                    bool(changed)
-                                    and all(
-                                        any(str(x).startswith(pref) for pref in allowed)
-                                        for x in changed
-                                    ),
-                                    "tuning changed trusted optimizer/checker: "
-                                    f"{sorted(changed)}",
-                                )
+                            # A tuning stage should leave optimizer_workspace untouched; if it
+                            # commits under registration_paths, every changed path must be
+                            # allowed and no frozen capture task file may be modified/deleted.
+                            violations = check_tuning_optimizer_changes(
+                                private_optimizer,
+                                frozen_optimizer,
+                                self.optimizer.registration_paths,
+                            )
+                            require(
+                                not violations,
+                                "tuning changed trusted optimizer/checker: "
+                                + "; ".join(violations),
+                            )
                         if stage in BENCHMARK_STAGES:
                             require(
                                 head(workspace) == frozen_commit,

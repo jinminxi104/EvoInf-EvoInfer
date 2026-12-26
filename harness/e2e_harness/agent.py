@@ -663,12 +663,27 @@ but do not edit it or commit into it. Keep the optimizer snapshot clean the same
 every measurement, log and report under this job directory, where nothing is committed: the
 controller discards the whole attempt when either snapshot ends up changed."""
 
+SNAPSHOT_TUNING = """The model (`request.workspace`) and optimizer (`request.optimizer_workspace`) paths in this
+request are PRIVATE read-only snapshots of the frozen model and frozen captured tasks/evaluators:
+do NOT edit, write files into, or `git commit` inside either snapshot during tuning (`block`,
+`layer`, `route`). Frozen capture task files (`eval.py`, `reference.py`, `workload.jsonl`,
+`definition.json`, `TASK.md`, `timings.csv`, `ADDITIONAL.md`) are immutable and
+`optimizer_workspace` is write-protected during execution; any uncommitted file or modification
+to frozen files discards the whole attempt. Write all tuning scratch, candidate kernels
+(`kernel.py`), solution JSONs, authoritative evaluator receipts, profiles, and exported artifacts
+under this attempt directory (`work/`, `exports/`, `evidence/`), where nothing is committed."""
+
 
 def prompt_for(request):
     stage = request["stage"]
     workflow = (request.get("config") or {}).get("workflow", "staged")
     tuning = stage in CELL_STAGES
-    snapshots = SNAPSHOT_FROZEN if stage in BENCHMARK_STAGES else SNAPSHOT_EDITABLE
+    if stage in BENCHMARK_STAGES:
+        snapshots = SNAPSHOT_FROZEN
+    elif tuning:
+        snapshots = SNAPSHOT_TUNING
+    else:
+        snapshots = SNAPSHOT_EDITABLE
     correctness_mode = (
         request.get("correctness_mode")
         or (request.get("config", {}).get("gates") or {}).get("correctness_mode", "strict")

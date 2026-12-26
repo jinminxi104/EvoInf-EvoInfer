@@ -17,8 +17,86 @@ from .evidence import validate_result
 from .extensions import get_optimizer
 
 
+FROZEN_TASK_FILENAMES = frozenset(
+    {
+        "eval.py",
+        "reference.py",
+        "workload.jsonl",
+        "definition.json",
+        "TASK.md",
+        "timings.csv",
+        "ADDITIONAL.md",
+    }
+)
+
+
 def _git(repo: str, *args: str) -> str:
     return subprocess.check_output(["git", "-C", repo, *args], text=True, timeout=60).strip()
+
+
+def check_tuning_optimizer_changes(
+    repo: str | Path,
+    frozen_head: str,
+    allowed_paths: tuple[str, ...] | list[str],
+) -> list[str]:
+    """Validate any commits made to optimizer_workspace during a tuning stage.
+
+    A tuning stage should normally leave optimizer_workspace untouched. If HEAD
+    advances, every touched path must lie under ``allowed_paths`` and no
+    pre-existing frozen capture task file (``FROZEN_TASK_FILENAMES``) may be
+    modified, deleted, typechanged, or renamed.
+    """
+    cur = _git(str(repo), "rev-parse", "HEAD")
+    if cur == frozen_head:
+        return []
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "diff", "--name-status", "-z", frozen_head, "HEAD"],
+        text=True,
+        timeout=60,
+    )
+    tokens = [t for t in raw.split("\0") if t]
+    entries: list[tuple[str, list[str]]] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        code = status[:1]
+        if code in ("R", "C"):
+            if idx + 1 >= len(tokens):
+                break
+            entries.append((code, [tokens[idx], tokens[idx + 1]]))
+            idx += 2
+        else:
+            if idx >= len(tokens):
+                break
+            entries.append((code, [tokens[idx]]))
+            idx += 1
+
+    if not entries:
+        return [f"empty commit advanced optimizer_workspace HEAD ({frozen_head} -> {cur})"]
+
+    disallowed_paths: list[str] = []
+    tampered_frozen: list[str] = []
+    for code, paths in entries:
+        for path in paths:
+            if not any(path.startswith(pref) for pref in allowed_paths):
+                disallowed_paths.append(path)
+        if code != "A":
+            for path in paths:
+                if Path(path).name in FROZEN_TASK_FILENAMES:
+                    tampered_frozen.append(f"{code}:{path}")
+
+    errors: list[str] = []
+    if disallowed_paths:
+        errors.append(
+            f"paths outside registration_paths {list(allowed_paths)}: "
+            f"{sorted(set(disallowed_paths))}"
+        )
+    if tampered_frozen:
+        errors.append(
+            f"modified/deleted frozen capture task files: {sorted(set(tampered_frozen))}"
+        )
+    return errors
 
 
 def check_stage(
@@ -93,18 +171,14 @@ def check_stage(
 
         if frozen_opt_head and stage in CELL_STAGES:
             try:
-                cur = _git(opt_ws, "rev-parse", "HEAD")
-                if cur != frozen_opt_head:
-                    changed = _git(opt_ws, "diff", "--name-only", frozen_opt_head, "HEAD").split()
-                    allowed = get_optimizer(request["config"]["optimizer"]).registration_paths
-                    disallowed = [
-                        c for c in changed if not any(c.startswith(pref) for pref in allowed)
-                    ]
-                    if disallowed or not changed:
-                        errors.append(
-                            f"{stage} modified frozen optimizer_workspace HEAD "
-                            f"({frozen_opt_head} -> {cur}): {sorted(disallowed or changed)}"
-                        )
+                allowed = get_optimizer(request["config"]["optimizer"]).registration_paths
+                violations = check_tuning_optimizer_changes(opt_ws, frozen_opt_head, allowed)
+                if violations:
+                    cur = _git(opt_ws, "rev-parse", "HEAD")
+                    errors.append(
+                        f"{stage} modified frozen optimizer_workspace HEAD "
+                        f"({frozen_opt_head} -> {cur}): {'; '.join(violations)}"
+                    )
             except Exception as exc:
                 errors.append(f"frozen optimizer check failed: {exc}")
 
